@@ -28,6 +28,7 @@ const chatRecallPrefix = "meeting:chat:recall:"
 type chatHandler struct {
 	rooms, messages *mongo.Collection
 	sessions        *redis.Client
+	hub             *chatHub
 }
 
 type chatRecall struct {
@@ -37,12 +38,13 @@ type chatRecall struct {
 }
 
 func registerChat(ctx context.Context, rooms gin.IRoutes, db *mongo.Database, sessions *redis.Client) error {
-	h := chatHandler{db.Collection(util.RoomCollection), db.Collection("messages"), sessions}
+	h := chatHandler{db.Collection(util.RoomCollection), db.Collection("messages"), sessions, &chatHub{rooms: make(map[string]map[*chatSubscriber]struct{})}}
 	if _, err := h.messages.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys: bson.D{{Key: "room_id", Value: 1}, {Key: "created_at", Value: 1}, {Key: "_id", Value: 1}},
 	}); err != nil {
 		return err
 	}
+	rooms.GET("/:roomKey/chat/ws", h.socket)
 	rooms.GET("/:roomKey/chats", h.list)
 	rooms.POST("/:roomKey/chat", h.send)
 	rooms.POST("/:roomKey/chats/:messageID/read", h.read)
@@ -193,6 +195,7 @@ func (h chatHandler) send(c *gin.Context) {
 		serverError(c)
 		return
 	}
+	h.hub.publish("chat:message", msg)
 	c.JSON(http.StatusCreated, msg)
 }
 
@@ -201,15 +204,19 @@ func (h chatHandler) read(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := h.messages.UpdateOne(c.Request.Context(), bson.M{
+	var msg model.Msg
+	err := h.messages.FindOneAndUpdate(c.Request.Context(), bson.M{
 		"_id": c.Param("messageID"), "room_id": roomID, "recipient_id": c.GetString("userID"),
-	}, bson.M{"$set": bson.M{"status": model.MsgRead}})
+	}, bson.M{"$set": bson.M{"status": model.MsgRead}}).Decode(&msg)
 	switch {
+	case errors.Is(err, mongo.ErrNoDocuments):
+		c.JSON(http.StatusNotFound, gin.H{"error": "message not found"})
 	case err != nil:
 		serverError(c)
-	case result.MatchedCount == 0:
-		c.JSON(http.StatusNotFound, gin.H{"error": "message not found"})
 	default:
+		if msg.Status != model.MsgRead {
+			h.hub.publish("chat:read", msg)
+		}
 		c.Status(http.StatusNoContent)
 	}
 }
@@ -227,13 +234,15 @@ func (h chatHandler) recall(c *gin.Context) {
 			"$created_at", bson.M{"$subtract": bson.A{"$$NOW", chatRecallWindow.Milliseconds()}},
 		}},
 	}
-	result, err := h.messages.DeleteOne(ctx, filter)
+	var msg model.Msg
+	err := h.messages.FindOneAndDelete(ctx, filter).Decode(&msg)
 	switch {
+	case errors.Is(err, mongo.ErrNoDocuments):
+		c.JSON(http.StatusNotFound, gin.H{"error": "message not found or recall window expired"})
 	case err != nil:
 		serverError(c)
-	case result.DeletedCount == 0:
-		c.JSON(http.StatusNotFound, gin.H{"error": "message not found or recall window expired"})
 	default:
+		h.hub.publish("chat:recalled", msg)
 		// MongoDB has already removed the message. The key also expires on its own.
 		_ = h.sessions.Del(ctx, chatRecallPrefix+id).Err()
 		c.Status(http.StatusNoContent)
