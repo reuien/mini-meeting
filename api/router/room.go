@@ -25,10 +25,11 @@ var meetingNumberPattern = regexp.MustCompile(`^[0-9]{8}$`)
 
 type roomHandler struct {
 	rooms *mongo.Collection
+	users *mongo.Collection
 }
 
 func RegisterRooms(ctx context.Context, r gin.IRouter, db *mongo.Database, sessions *redis.Client) error {
-	h := roomHandler{rooms: db.Collection(util.RoomCollection)}
+	h := roomHandler{rooms: db.Collection(util.RoomCollection), users: db.Collection(util.UserCollection)}
 	_, err := h.rooms.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys: bson.D{{Key: "member_ids", Value: 1}},
 		Options: options.Index().SetUnique(true).SetName("active_member_unique").
@@ -58,9 +59,10 @@ func RegisterRooms(ctx context.Context, r gin.IRouter, db *mongo.Database, sessi
 	})
 	rooms.POST("", h.create)
 	rooms.POST("/:roomKey/join", h.join)
+	rooms.GET("/:roomKey/members", h.members)
 	rooms.POST("/:roomKey/leave", h.leave)
 	rooms.POST("/:roomKey/end", h.end)
-	return nil
+	return registerChat(ctx, rooms, db, sessions)
 }
 
 func (h roomHandler) create(c *gin.Context) {
@@ -127,6 +129,52 @@ func (h roomHandler) join(c *gin.Context) {
 	default:
 		c.JSON(http.StatusOK, room)
 	}
+}
+
+func (h roomHandler) members(c *gin.Context) {
+	number := c.Param("roomKey")
+	if !meetingNumberPattern.MatchString(number) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "meeting number must be 8 digits"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	var room model.Room
+	err := h.rooms.FindOne(ctx, bson.M{
+		"meeting_number": number, "ended_at": nil, "member_ids": c.GetString("userID"),
+	}).Decode(&room)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "active joined room not found"})
+		return
+	}
+	if err != nil {
+		serverError(c)
+		return
+	}
+
+	cursor, err := h.users.Find(ctx, bson.M{"_id": bson.M{"$in": room.MemberIDs}},
+		options.Find().SetProjection(bson.M{"_id": 1, "username": 1, "name": 1}))
+	if err != nil {
+		serverError(c)
+		return
+	}
+	var users []model.User
+	if err := cursor.All(ctx, &users); err != nil {
+		serverError(c)
+		return
+	}
+	byID := make(map[string]model.User, len(users))
+	for _, user := range users {
+		byID[user.ID] = user
+	}
+	members := make([]model.User, 0, len(users))
+	for _, id := range room.MemberIDs {
+		if user, ok := byID[id]; ok {
+			members = append(members, user)
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"members": members})
 }
 
 func (h roomHandler) leave(c *gin.Context) {
